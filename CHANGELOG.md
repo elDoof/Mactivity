@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
+- Customize individual main-window gauges, details and history graphs, with
+  Essentials and Show all presets shared by the panel and floating widget.
+- Denser spacing and two-column history graphs reduce panel height. Previous
+  Compact Mode visibility is preserved, with spacing now controlled separately.
+- Open Settings directly from the floating widget.
+
+- Cleaning mode: disables the keyboard for 15 seconds to 2 minutes so it can be
+  wiped down. A full-screen overlay shows the countdown and a Done button, and
+  the block ends by itself on sleep, screen lock or quit.
 - In-app updater: checks GitHub Releases daily, and installs a new version in
   place after verifying its Developer ID signature, bundle identifier and
   notarization. Downgrades are refused and a failed replacement rolls back.

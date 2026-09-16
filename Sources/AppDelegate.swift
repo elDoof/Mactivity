@@ -16,6 +16,7 @@ enum Defaults {
         "menuBarShowNetwork": false,
         "menuBarShowBattery": false,
         "automaticUpdateChecks": true,
+        "cleaningDuration": KeyboardLock.defaultDuration,
     ]
 }
 
@@ -27,6 +28,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        PanelElement.migrateVisibility(in: .standard)
         UserDefaults.standard.register(defaults: Defaults.registry)
 
         popover = NSPopover()
@@ -77,6 +79,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // The event tap dies with the process either way; this just takes the
+        // overlay down in the same frame rather than leaving it on screen for
+        // the moment it takes to exit.
+        KeyboardLock.shared.stop()
         labelTimer?.invalidate()
         updateTimer?.invalidate()
         monitor.stopMonitoring()
@@ -87,6 +93,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { togglePopover() }
         return true
+    }
+
+    /// Cleaning mode covers the screen, so the popover it was started from has
+    /// to get out of the way first.
+    func closePopover() {
+        if popover.isShown { popover.performClose(nil) }
     }
 
     @objc func togglePopover() {

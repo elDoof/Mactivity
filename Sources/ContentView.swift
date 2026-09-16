@@ -80,9 +80,9 @@ final class FloatingWindowManager: NSObject, NSWindowDelegate {
     /// Follows the content height, keeping the panel's top edge where the user
     /// put it rather than growing downward from the bottom-left origin.
     func resize(toContentHeight height: CGFloat) {
-        guard let window, height > 100 else { return }
+        guard let window, height > 0 else { return }
         let maxHeight = ((window.screen ?? NSScreen.main)?.visibleFrame.height ?? 900) - 40
-        let target = min(height, maxHeight)
+        let target = min(max(height, 100), maxHeight)
         var frame = window.frame
         let sized = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 340, height: target))
         guard abs(frame.height - sized.height) > 1 else { return }
@@ -334,6 +334,7 @@ struct ContentView: View {
     /// size, so the popover and the floating panel can follow it.
     var onHeightChange: ((CGFloat) -> Void)? = nil
 
+    @AppStorage("visiblePanelElements") private var visiblePanelElements = PanelElement.allMask
     @AppStorage("showTopProcesses") private var showTopProcesses = true
     @AppStorage("appTheme") private var appTheme: AppTheme = .blue
     @AppStorage("isFloatingWidget") private var isFloatingWidget = false
@@ -344,8 +345,10 @@ struct ContentView: View {
     @AppStorage("menuBarShowNetwork") private var menuBarShowNetwork = false
     @AppStorage("menuBarShowBattery") private var menuBarShowBattery = false
     @AppStorage("automaticUpdateChecks") private var automaticUpdateChecks = true
+    @AppStorage("cleaningDuration") private var cleaningDuration = KeyboardLock.defaultDuration
 
     @ObservedObject private var updater = Updater.shared
+    @ObservedObject private var keyboardLock = KeyboardLock.shared
 
     @State private var showingSettings = false
     @State private var headerHeight: CGFloat = 0
@@ -380,7 +383,7 @@ struct ContentView: View {
         .onPreferenceChange(HeaderHeightKey.self) { headerHeight = $0 }
         .onPreferenceChange(ContentHeightKey.self) { contentHeight = $0 }
         .onChange(of: headerHeight + contentHeight) { _, total in
-            if total > 100 { onHeightChange?(total) }
+            if total > 0 { onHeightChange?(max(total, 100)) }
         }
         .onAppear {
             monitor.startMonitoring()
@@ -419,19 +422,18 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Close widget")
-            } else {
-                Button {
-                    showingSettings.toggle()
-                } label: {
-                    Image(systemName: showingSettings ? "chevron.left.circle.fill" : "gearshape.fill")
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help(showingSettings ? "Back" : "Settings")
             }
+            Button {
+                showingSettings.toggle()
+            } label: {
+                Image(systemName: showingSettings ? "chevron.left.circle.fill" : "gearshape.fill")
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(showingSettings ? "Back" : "Settings")
         }
         .padding(.horizontal, 16)
-        .padding(.top, 20)
+        .padding(.top, 12)
         .padding(.bottom, 12)
         .background(Color(NSColor.windowBackgroundColor).opacity(0.8))
     }
@@ -443,13 +445,15 @@ struct ContentView: View {
         let probe = NSHostingView(rootView: ContentView(monitor: monitor, scrolls: false))
         probe.layoutSubtreeIfNeeded()
         let height = probe.fittingSize.height
-        return height > 100 ? height : 700
+        return height > 0 ? max(height, 100) : 700
     }
 
     // MARK: - Settings
 
     private var settingsView: some View {
         VStack(alignment: .leading, spacing: 12) {
+            panelVisibilitySettings
+
             settingsSection("MENU BAR") {
                 Toggle("CPU", isOn: $menuBarShowCPU)
                 Toggle("Memory", isOn: $menuBarShowRAM)
@@ -459,8 +463,7 @@ struct ContentView: View {
             }
 
             settingsSection("PANEL") {
-                Toggle("Compact mode", isOn: $isCompactMode)
-                Toggle("Show top processes", isOn: $showTopProcesses)
+                Toggle("Dense layout", isOn: $isCompactMode)
                 Toggle("Floating widget", isOn: $isFloatingWidget)
                 HStack {
                     Text("Accent").font(.system(size: 12))
@@ -473,6 +476,10 @@ struct ContentView: View {
                     .labelsHidden()
                     .frame(width: 110)
                 }
+            }
+
+            settingsSection("CLEANING MODE") {
+                cleaningModeControls
             }
 
             settingsSection("GENERAL") {
@@ -518,6 +525,104 @@ struct ContentView: View {
         .controlSize(.small)
         .padding(.horizontal, 16)
         .padding(.top, 4)
+    }
+
+    private func shows(_ element: PanelElement) -> Bool {
+        visiblePanelElements & element.mask != 0
+    }
+
+    private func visibilityBinding(_ element: PanelElement) -> Binding<Bool> {
+        Binding(get: { shows(element) }, set: { enabled in
+            if enabled { visiblePanelElements |= element.mask }
+            else { visiblePanelElements &= ~element.mask }
+        })
+    }
+
+    private var panelVisibilitySettings: some View {
+        settingsSection("MAIN WINDOW") {
+            HStack {
+                Button("Essentials") {
+                    visiblePanelElements = PanelElement.essentialsMask
+                    showTopProcesses = false
+                    isCompactMode = true
+                }
+                Button("Show all") {
+                    visiblePanelElements = PanelElement.allMask
+                    showTopProcesses = true
+                    isCompactMode = false
+                }
+            }
+            Text("Choose what appears in the panel and floating widget.")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(PanelElement.Group.allCases, id: \.self) { group in
+                DisclosureGroup(group.rawValue) {
+                    ForEach(PanelElement.allCases.filter { $0.group == group }) { element in
+                        Toggle(element.title, isOn: visibilityBinding(element))
+                            .disabled(element == .battery && !monitor.hasBattery)
+                    }
+                    if group == .details {
+                        Toggle("Top processes", isOn: $showTopProcesses)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blocks the keyboard so it can be wiped down. The way back out is a mouse
+    /// click or the countdown, both spelled out on the overlay itself before
+    /// anything is blocked.
+    @ViewBuilder
+    private var cleaningModeControls: some View {
+        HStack {
+            Text("Duration").font(.system(size: 12))
+            Spacer()
+            Picker("", selection: $cleaningDuration) {
+                ForEach(KeyboardLock.durations, id: \.self) { seconds in
+                    Text(seconds < 60 ? "\(seconds) sec" : "\(seconds / 60) min").tag(seconds)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 110)
+        }
+
+        Button {
+            (NSApp.delegate as? AppDelegate)?.closePopover()
+            keyboardLock.start(seconds: cleaningDuration)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "keyboard.fill")
+                Text("Disable Keyboard")
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .background(appTheme.color.opacity(0.2))
+            .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+        .disabled(keyboardLock.isActive)
+
+        if keyboardLock.permissionNeeded {
+            Text("Mactivity needs Accessibility access to block keys. Turn it on for Mactivity, then try again.")
+                .font(.system(size: 9))
+                .foregroundColor(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Open Accessibility Settings") { keyboardLock.openAccessibilitySettings() }
+                .font(.system(size: 10))
+                .buttonStyle(.link)
+        } else if let reason = keyboardLock.blockedReason {
+            Text(reason)
+                .font(.system(size: 9))
+                .foregroundColor(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("Blocks every key, including the function row, until the timer ends or you click Done. The trackpad, mouse and power button keep working.")
+                .font(.system(size: 9))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// The update pane never installs anything on its own: each step past
@@ -608,32 +713,39 @@ struct ContentView: View {
     // MARK: - Main
 
     private var mainView: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: isCompactMode ? 6 : 10) {
             // Hardware Info Panel
-            VStack(spacing: 4) {
-                Text(monitor.macModel.isEmpty ? "Loading Hardware..." : monitor.macModel)
-                    .font(.system(size: 11, weight: .bold))
-                HStack {
-                    Text(monitor.gpuName).font(.system(size: 9)).foregroundColor(.secondary).lineLimit(1)
-                    Spacer()
-                    Text("IP: \(monitor.localIP)").font(.system(size: 9)).foregroundColor(.secondary)
+            if shows(.hardware) {
+                VStack(spacing: 4) {
+                    Text(monitor.macModel.isEmpty ? "Loading Hardware..." : monitor.macModel)
+                        .font(.system(size: 11, weight: .bold))
+                    HStack {
+                        Text(monitor.gpuName).font(.system(size: 9)).foregroundColor(.secondary).lineLimit(1)
+                        Spacer()
+                        Text("IP: \(monitor.localIP)").font(.system(size: 9)).foregroundColor(.secondary)
+                    }
                 }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
+
             }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
 
             // Rings Row
-            HStack(spacing: 12) {
-                RingView(value: monitor.cpuUsage, color: appTheme.color, title: "CPU", subtitle: "Load")
-                RingView(value: monitor.gpuUsage, color: .mint, title: "GPU", subtitle: "Load")
-                RingView(value: monitor.memoryUsage, color: .purple, title: "MEM", subtitle: monitor.usedMemoryCompact)
-                RingView(value: monitor.diskUsagePercent, color: .orange, title: "DISK", subtitle: monitor.usedDiskCompact)
+            if PanelElement.allCases.contains(where: { $0.group == .gauges && shows($0) }) {
+                HStack(spacing: 12) {
+                    if shows(.cpu) { RingView(value: monitor.cpuUsage, color: appTheme.color, title: "CPU", subtitle: "Load") }
+                    if shows(.gpu) { RingView(value: monitor.gpuUsage, color: .mint, title: "GPU", subtitle: "Load") }
+                    if shows(.memory) { RingView(value: monitor.memoryUsage, color: .purple, title: "MEM", subtitle: monitor.usedMemoryCompact) }
+                    if shows(.disk) { RingView(value: monitor.diskUsagePercent, color: .orange, title: "DISK", subtitle: monitor.usedDiskCompact) }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, isCompactMode ? 8 : 12).padding(.horizontal, 12)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
+
             }
-            .padding(.vertical, 12).padding(.horizontal, 12)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
 
             // Detailed Memory Panel
-            if !isCompactMode {
+            if shows(.memoryDetail) {
                 VStack(spacing: 8) {
                     HStack {
                         Text("MEMORY PRESSURE").font(.system(size: 9, weight: .bold)).foregroundColor(.secondary)
@@ -665,17 +777,20 @@ struct ContentView: View {
             }
 
             // Per-Core Equalizer
-            VStack(alignment: .leading, spacing: 6) {
-                Text("CORES").font(.system(size: 9, weight: .bold)).foregroundColor(.secondary)
-                if !monitor.coreUsages.isEmpty {
-                    CoreEqualizerView(coreUsages: monitor.coreUsages, accentColor: appTheme.color)
-                } else {
-                    Text("Loading...").font(.system(size: 10)).foregroundColor(.secondary)
+            if shows(.cores) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("CORES").font(.system(size: 9, weight: .bold)).foregroundColor(.secondary)
+                    if !monitor.coreUsages.isEmpty {
+                        CoreEqualizerView(coreUsages: monitor.coreUsages, accentColor: appTheme.color)
+                    } else {
+                        Text("Loading...").font(.system(size: 10)).foregroundColor(.secondary)
+                    }
                 }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
+
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
 
             // Top Processes
             if showTopProcesses && !monitor.topProcesses.isEmpty {
@@ -710,17 +825,22 @@ struct ContentView: View {
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
             }
 
-            // Network & Uptime (Hidden in compact mode)
-            if !isCompactMode {
+            // Only create the details card when at least one row is visible.
+            if shows(.network) || shows(.diskActivity) || shows(.uptime) || (shows(.battery) && monitor.hasBattery) {
                 VStack(spacing: 8) {
-                    InfoRow(icon: "arrow.down.circle.fill", title: "Download", value: monitor.networkDownloadRate, color: .cyan)
-                    InfoRow(icon: "arrow.up.circle.fill", title: "Upload", value: monitor.networkUploadRate, color: .pink)
-                    Divider()
-                    InfoRow(icon: "internaldrive.fill", title: "Disk Read", value: monitor.diskReadRate, color: .orange)
-                    InfoRow(icon: "internaldrive.fill", title: "Disk Write", value: monitor.diskWriteRate, color: .orange)
-                    Divider()
-                    InfoRow(icon: "clock.fill", title: "Uptime", value: monitor.upTime, color: .yellow)
-                    if monitor.hasBattery {
+                    if shows(.network) {
+                        InfoRow(icon: "arrow.down.circle.fill", title: "Download", value: monitor.networkDownloadRate, color: .cyan)
+                        InfoRow(icon: "arrow.up.circle.fill", title: "Upload", value: monitor.networkUploadRate, color: .pink)
+                    }
+                    if shows(.diskActivity) {
+                        if shows(.network) { Divider() }
+                        InfoRow(icon: "internaldrive.fill", title: "Disk Read", value: monitor.diskReadRate, color: .orange)
+                        InfoRow(icon: "internaldrive.fill", title: "Disk Write", value: monitor.diskWriteRate, color: .orange)
+                    }
+                    if shows(.uptime) {
+                        InfoRow(icon: "clock.fill", title: "Uptime", value: monitor.upTime, color: .yellow)
+                    }
+                    if shows(.battery) && monitor.hasBattery {
                         InfoRow(icon: monitor.batteryIsCharging ? "battery.100.bolt" : "battery.50",
                                 title: "Battery",
                                 value: String(format: "%.0f%%%@", monitor.batteryPercent, monitor.batteryIsCharging ? " charging" : ""),
@@ -730,18 +850,27 @@ struct ContentView: View {
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(NSColor.controlBackgroundColor).opacity(0.6)))
 
-                // Graphs
-                VStack(spacing: 8) {
-                    MiniGraphView(title: "CPU History", icon: "cpu", color: appTheme.color, history: monitor.cpuHistory)
-                    MiniGraphView(title: "GPU History", icon: "sparkles.tv", color: .mint, history: monitor.gpuHistory)
-                    MiniGraphView(title: "Memory History", icon: "memorychip", color: .purple, history: monitor.memoryHistory)
-                    MiniGraphView(title: "Network History (KB/s)", icon: "network", color: .cyan, history: monitor.networkHistory, dynamicScale: true)
+            }
+
+            if PanelElement.allCases.contains(where: { $0.group == .history && shows($0) }) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
+                    if shows(.cpuHistory) { MiniGraphView(title: "CPU", icon: "cpu", color: appTheme.color, history: monitor.cpuHistory) }
+                    if shows(.gpuHistory) { MiniGraphView(title: "GPU", icon: "sparkles.tv", color: .mint, history: monitor.gpuHistory) }
+                    if shows(.memoryHistory) { MiniGraphView(title: "Memory", icon: "memorychip", color: .purple, history: monitor.memoryHistory) }
+                    if shows(.networkHistory) { MiniGraphView(title: "Net KB/s", icon: "network", color: .cyan, history: monitor.networkHistory, dynamicScale: true) }
                 }
             }
 
-            Spacer(minLength: 16)
+            if visiblePanelElements & PanelElement.allMask == 0 && !showTopProcesses {
+                Text("No elements selected. Choose what to show in Settings.")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 16)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
+        .padding(.bottom, 12)
     }
 }

@@ -19,7 +19,13 @@ and no network access.
 - **Top processes** — the five heaviest CPU consumers, with the option to quit
   one from the list.
 - **Detachable widget** — float the panel above other windows on any Space.
-- **Compact mode**, six accent colours, and Launch at Login.
+- **Cleaning mode** — disable the keyboard for up to two minutes so you can
+  wipe it down without typing into anything.
+- **Customizable panel** — choose individual gauges, details and history graphs
+  in Settings → Main Window. Essentials shows CPU, memory and network speeds;
+  Show all restores every section. Choices also apply to the floating widget.
+- **Dense layout**, two-column history graphs, six accent colours, and Launch
+  at Login.
 - **In-app updates** — Mactivity checks for new versions once a day and can
   install one in place. Nothing is downloaded or replaced without asking.
 
@@ -45,6 +51,23 @@ shasum -a 256 -c SHA256SUMS.txt
 
 Mactivity has no window of its own — after launching, look for the waveform
 icon in the menu bar.
+
+## Cleaning mode
+
+**Disable Keyboard** in the settings pane blocks every key — including the
+function row — for the duration you pick, so you can wipe the keyboard down
+without typing into whatever is in front. A full-screen overlay shows what is
+happening and counts down.
+
+The trackpad, mouse and power button keep working, so there is no way to get
+stuck: click **Done**, let the countdown run out, or quit Mactivity. The block
+also ends on its own if the Mac sleeps or the screen locks, and it lives
+entirely inside the running process — if Mactivity is killed or the Mac
+restarts, the keyboard comes straight back.
+
+Blocking keys needs Accessibility access, which macOS asks for the first time
+you use cleaning mode; nothing else in Mactivity uses it. Keystrokes are
+discarded unread — they are never inspected, stored or sent anywhere.
 
 ## Updates
 

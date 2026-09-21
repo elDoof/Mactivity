@@ -16,6 +16,18 @@ struct ProcessInfoModel: Identifiable {
     let pid: Int32
     let name: String
     let cpu: Double
+    /// Resident size in megabytes.
+    let memory: Double
+}
+
+/// Which column the process list is ranked by. The two orderings answer
+/// different questions — what is burning the battery right now, and what is
+/// holding onto memory — so both are gathered from the same sample.
+enum ProcessSort: String, CaseIterable, Identifiable {
+    case cpu = "CPU"
+    case memory = "Memory"
+
+    var id: String { rawValue }
 }
 
 /// Polls system statistics once per second. All mutation happens on the main
@@ -51,13 +63,20 @@ class ActivityMonitor: ObservableObject {
     @Published var batteryPercent: Double = 0.0
     @Published var batteryIsCharging: Bool = false
     @Published var hasBattery: Bool = false
+    /// Empty when macOS has not finished estimating, which it reports as -1
+    /// for the first minute or so after a power source changes.
+    @Published var batteryTimeRemaining: String = ""
+    @Published var batteryCycleCount: Int = 0
+    @Published var batteryHealthPercent: Double = 0
+    @Published var batteryCondition: String = ""
 
     @Published var cpuHistory: [DataPoint] = []
     @Published var memoryHistory: [DataPoint] = []
     @Published var gpuHistory: [DataPoint] = []
     @Published var networkHistory: [DataPoint] = []
 
-    @Published var topProcesses: [ProcessInfoModel] = []
+    @Published var topProcessesByCPU: [ProcessInfoModel] = []
+    @Published var topProcessesByMemory: [ProcessInfoModel] = []
 
     @Published var coreUsages: [Double] = []
     @Published var memoryPressure: String = "Normal"
@@ -204,7 +223,8 @@ class ActivityMonitor: ObservableObject {
     func terminateProcess(pid: Int32, force: Bool = false) {
         guard pid > 0 else { return }
         kill(pid, force ? SIGKILL : SIGTERM)
-        topProcesses.removeAll { $0.pid == pid }
+        topProcessesByCPU.removeAll { $0.pid == pid }
+        topProcessesByMemory.removeAll { $0.pid == pid }
     }
 
     private func updateDiskIO() {
@@ -237,12 +257,28 @@ class ActivityMonitor: ObservableObject {
         let readDiff = readBytes >= previousDiskRead ? readBytes - previousDiskRead : 0
         let writeDiff = writeBytes >= previousDiskWrite ? writeBytes - previousDiskWrite : 0
 
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useMB, .useKB, .useBytes]
-        formatter.countStyle = .file
+        diskReadRate = Self.rateString(readDiff)
+        diskWriteRate = Self.rateString(writeDiff)
+    }
 
-        diskReadRate = formatter.string(fromByteCount: Int64(clamping: readDiff)) + "/s"
-        diskWriteRate = formatter.string(fromByteCount: Int64(clamping: writeDiff)) + "/s"
+    /// One formatter, reused: building a ByteCountFormatter is not free and
+    /// four rates are formatted every second.
+    private static let rateFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        // Left to itself the formatter spells zero as "Zero bytes", which reads
+        // as a fault rather than as idle — and in the menu bar it is wider than
+        // any real reading, so the whole item jumps when traffic starts.
+        formatter.allowsNonnumericFormatting = false
+        return formatter
+    }()
+
+    /// Generic over width because the network counters are 32-bit and the disk
+    /// counters are 64-bit.
+    static func rateString(_ bytesPerSecond: some BinaryInteger) -> String {
+        guard bytesPerSecond > 0 else { return "0 KB/s" }
+        return rateFormatter.string(fromByteCount: Int64(clamping: bytesPerSecond)) + "/s"
     }
 
     private func updateMemoryPressure() {
@@ -346,6 +382,17 @@ class ActivityMonitor: ObservableObject {
             hasBattery = true
             batteryPercent = (Double(current) / Double(max)) * 100.0
             batteryIsCharging = (info[kIOPSIsChargingKey] as? Bool) ?? false
+            batteryCondition = (info[kIOPSBatteryHealthKey] as? String) ?? ""
+
+            // macOS reports -1 while it is still estimating, which it does for
+            // the first minute after the power source changes. Showing "-1 min"
+            // would be worse than showing nothing.
+            let minutes = batteryIsCharging
+                ? (info[kIOPSTimeToFullChargeKey] as? Int ?? -1)
+                : (info[kIOPSTimeToEmptyKey] as? Int ?? -1)
+            batteryTimeRemaining = minutes > 0 ? Self.durationText(minutes: minutes) : ""
+
+            updateBatteryHealth()
             return
         }
 
@@ -353,11 +400,48 @@ class ActivityMonitor: ObservableObject {
         hasBattery = false
     }
 
+    private static func durationText(minutes: Int) -> String {
+        minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m"
+    }
+
+    /// Cycle count and capacity live in the IORegistry rather than in the power
+    /// source description. Both are absent on a Mac without a smart battery, so
+    /// every read is optional and a miss simply leaves the row hidden.
+    private func updateBatteryHealth() {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                  IOServiceMatching("AppleSmartBattery"))
+        guard service != 0 else { return }
+        defer { IOObjectRelease(service) }
+
+        var propertiesRef: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &propertiesRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let properties = propertiesRef?.takeRetainedValue() as? [String: Any] else { return }
+
+        batteryCycleCount = properties["CycleCount"] as? Int ?? batteryCycleCount
+
+        // NominalChargeCapacity is what the pack holds today; DesignCapacity is
+        // what it held new. Their ratio is the same number System Settings
+        // shows as Maximum Capacity.
+        if let design = properties["DesignCapacity"] as? Int, design > 0,
+           let nominal = (properties["NominalChargeCapacity"] as? Int)
+                ?? (properties["AppleRawMaxCapacity"] as? Int) {
+            batteryHealthPercent = min(Double(nominal) / Double(design) * 100, 100)
+        }
+    }
+
+    /// Ranks processes by CPU and by resident memory from a single sample.
+    ///
+    /// This still shells out to `ps`. libproc would avoid the fork, but
+    /// `proc_pidinfo(PROC_PIDTASKINFO)` is refused for processes the user does
+    /// not own — on a normal account that hides WindowServer, kernel_task and
+    /// every daemon, which is most of what someone opens a monitor to find.
+    /// The subprocess runs every fourth tick on a background queue; the fork
+    /// is cheaper than the blind spot.
     private func updateTopProcesses() {
         DispatchQueue.global(qos: .background).async {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/ps")
-            task.arguments = ["-eo", "pid,pcpu,comm", "-r"]
+            task.arguments = ["-eo", "pid,pcpu,rss,comm"]
             let pipe = Pipe()
             task.standardOutput = pipe
             task.standardError = FileHandle.nullDevice
@@ -370,23 +454,28 @@ class ActivityMonitor: ObservableObject {
                 task.waitUntilExit()
 
                 guard let output = String(data: data, encoding: .utf8) else { return }
-                let lines = output.split(separator: "\n").dropFirst().prefix(5)
-                var top = [ProcessInfoModel]()
-                for line in lines {
+                var all = [ProcessInfoModel]()
+                for line in output.split(separator: "\n").dropFirst() {
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
-                    let parts = trimmed.split(separator: " ", maxSplits: 2)
-                    if parts.count == 3,
-                       let pid = Int32(parts[0]),
-                       let cpu = Double(parts[1]) {
-                        var name = String(parts[2]).trimmingCharacters(in: .whitespaces)
-                        if let lastSlash = name.lastIndex(of: "/") {
-                            name = String(name[name.index(after: lastSlash)...])
-                        }
-                        top.append(ProcessInfoModel(pid: pid, name: name, cpu: cpu))
+                    let parts = trimmed.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+                    guard parts.count == 4,
+                          let pid = Int32(parts[0]),
+                          let cpu = Double(parts[1]),
+                          let residentKB = Double(parts[2]) else { continue }
+
+                    var name = String(parts[3]).trimmingCharacters(in: .whitespaces)
+                    if let lastSlash = name.lastIndex(of: "/") {
+                        name = String(name[name.index(after: lastSlash)...])
                     }
+                    all.append(ProcessInfoModel(pid: pid, name: name, cpu: cpu,
+                                                memory: residentKB / 1024))
                 }
+
+                let byCPU = Array(all.sorted { $0.cpu > $1.cpu }.prefix(5))
+                let byMemory = Array(all.sorted { $0.memory > $1.memory }.prefix(5))
                 DispatchQueue.main.async {
-                    self.topProcesses = top
+                    self.topProcessesByCPU = byCPU
+                    self.topProcessesByMemory = byMemory
                 }
             } catch { }
         }
@@ -586,12 +675,8 @@ class ActivityMonitor: ObservableObject {
         previousInterfaceSent = currentSent
         previousInterfaceReceived = currentReceived
 
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useBytes, .useKB, .useMB]
-        formatter.countStyle = .file
-
-        networkUploadRate = formatter.string(fromByteCount: Int64(sentDiff)) + "/s"
-        networkDownloadRate = formatter.string(fromByteCount: Int64(receivedDiff)) + "/s"
+        networkUploadRate = Self.rateString(sentDiff)
+        networkDownloadRate = Self.rateString(receivedDiff)
 
         let totalKbps = (Double(sentDiff) + Double(receivedDiff)) / 1024.0
         append(DataPoint(time: now, value: totalKbps), to: &networkHistory)

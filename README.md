@@ -11,13 +11,16 @@ and no network access.
 
 - **Menu bar readout** — show CPU, memory, network or battery next to the
   clock, in a monospaced font that doesn't jitter as the digits change.
-- **At-a-glance panel** — CPU, GPU, memory and disk as usage rings, with a
-  60-second history graph for each.
+- **At-a-glance panel** — CPU, GPU, memory and disk as load meters, with
+  history graphs that reach back one minute, ten minutes or an hour.
 - **Per-core load** — a live bar for every performance and efficiency core.
 - **Memory detail** — app, wired and compressed breakdown, live memory
   pressure.
-- **Top processes** — the five heaviest CPU consumers, with the option to quit
-  one from the list.
+- **Processes** — the heaviest processes by current CPU load or by memory,
+  with a filter by name or PID, up to fifteen rows, and Quit, Force Quit,
+  Reveal in Finder and copy actions on right-click.
+- **Temperatures and fans** — CPU, GPU, SSD and battery temperatures, fan
+  speeds, and the system's thermal state, on Macs that report them.
 - **Detachable widget** — float the panel above other windows on any Space.
 - **Cleaning mode** — disable the keyboard for up to two minutes so you can
   wipe it down without typing into anything.
@@ -92,6 +95,14 @@ Updating requires write access to wherever Mactivity is installed.
 - **Quitting a process** sends `SIGTERM`, letting it shut down and save. Hold
   **Option** while clicking to send `SIGKILL` instead, which is immediate but
   discards unsaved work.
+- **CPU per process** is the share of one core used over the last few
+  seconds, so a busy multithreaded process can read above 100% — the same
+  convention as Activity Monitor and `top`.
+- **Processes owned by the system** or another user cannot be quit from a
+  normal account; Mactivity says so instead of pretending it worked.
+- **Temperatures and fan speeds** have no public macOS API. Mactivity reads
+  them the way other monitors do, and hides any reading the Mac does not
+  provide. The thermal state comes from the public API and is always shown.
 - **Quit Mactivity** from the gear menu, or press <kbd>Q</kbd> while the panel
   is open.
 
@@ -110,6 +121,14 @@ Building only the executable works with the Command Line Tools alone:
 
 ```sh
 swift build -c release
+```
+
+The unit tests cover the logic behind the readings — version comparison for
+the updater, rate and per-process CPU maths, history bucketing and sensor
+decoding. XCTest ships with Xcode rather than the Command Line Tools:
+
+```sh
+swift test
 ```
 
 A universal binary additionally needs a full Xcode install, since the two-
@@ -140,16 +159,20 @@ Set `SKIP_NOTARIZE=1` to sign and package without submitting to Apple.
 
 | Path | Contents |
 | --- | --- |
-| `Sources/main.swift` | AppKit entry point |
-| `Sources/AppDelegate.swift` | Status item, popover, menu bar label |
-| `Sources/ActivityMonitor.swift` | Statistics collection |
-| `Sources/ContentView.swift` | Panel, floating widget, settings |
+| `Sources/MactivityMonitor/main.swift` | AppKit entry point |
+| `Sources/MactivityMonitor/AppDelegate.swift` | Status item, popover, menu bar label |
+| `Sources/MactivityMonitor/ActivityMonitor.swift` | Statistics collection |
+| `Sources/MactivityMonitor/SensorReader.swift` | Temperatures and fan speeds |
+| `Sources/MactivityMonitor/ContentView.swift` | Panel, floating widget, settings |
+| `Sources/MactivityCore/` | Testable maths and parsing: rates, process CPU, history, versions, sensor values |
+| `Tests/MactivityCoreTests/` | Unit tests for `MactivityCore` |
 | `build_app.sh` | Bundle assembly and signing |
 | `release.sh` | Signed, notarized release artifacts |
 
 Statistics come from the system directly — `host_statistics`, `sysctl`,
 IOKit registry properties, `getifaddrs` and IOPowerSources — rather than by
-shelling out, with the single exception of `ps` for the process list.
+shelling out, with the single exception of `ps` for the process list, which
+only runs while a process list is on screen.
 
 ## License
 

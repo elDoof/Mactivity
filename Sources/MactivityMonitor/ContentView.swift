@@ -1,5 +1,6 @@
 import SwiftUI
 import ServiceManagement
+import MactivityCore
 
 enum AppTheme: String, CaseIterable, Identifiable {
     case blue = "Blue", mint = "Mint", purple = "Purple", orange = "Orange", pink = "Pink", green = "Green"
@@ -165,56 +166,69 @@ struct MiniGraphView: View {
     let title: String
     let icon: String
     let color: Color
-    let history: [DataPoint]
+    let history: MetricHistory
+    let range: HistoryRange
     let dynamicScale: Bool
 
-    init(title: String, icon: String, color: Color, history: [DataPoint], dynamicScale: Bool = false) {
+    init(title: String, icon: String, color: Color, history: MetricHistory,
+         range: HistoryRange, dynamicScale: Bool = false) {
         self.title = title
         self.icon = icon
         self.color = color
         self.history = history
+        self.range = range
         self.dynamicScale = dynamicScale
     }
 
-    /// Index into `history` under the pointer. Holding an index rather than a
-    /// sample means the readout follows the cursor position as the window
+    /// Pointer position as a fraction of the graph's width. Holding a position
+    /// rather than a sample means the readout follows the cursor as the window
     /// scrolls, instead of freezing on a sample that has aged out.
-    @State private var hoveredIndex: Int?
+    @State private var hoverFraction: Double?
+
+    private var runs: [[HistoryPosition]] {
+        HistoryLayout.segments(of: history.points(for: range), in: range)
+    }
 
     /// Percentage graphs are pinned to 0-100 so the shape is comparable over
     /// time; the network graph has no ceiling, so it tracks its own peak.
-    private var upperBound: Double {
+    private func upperBound(_ runs: [[HistoryPosition]]) -> Double {
         guard dynamicScale else { return 100 }
-        let peak = history.map(\.value).max() ?? 0
+        let peak = runs.joined().map(\.value).max() ?? 0
         return peak > 1 ? peak * 1.15 : 1
     }
 
-    private var hoveredValue: Double? {
-        guard let index = hoveredIndex, history.indices.contains(index) else { return nil }
-        return history[index].value
-    }
-
-    /// With no pointer the card still shows the current reading, so the graphs
-    /// are not the one place in the panel without a number on it.
-    private var displayedValue: Double? {
-        hoveredValue ?? history.last?.value
+    /// The point nearest the pointer, if the pointer is over the graph.
+    private func hovered(in runs: [[HistoryPosition]]) -> HistoryPosition? {
+        guard let hoverFraction else { return nil }
+        return runs.joined().min { abs($0.fraction - hoverFraction) < abs($1.fraction - hoverFraction) }
     }
 
     var body: some View {
+        let runs = self.runs
+        let hoveredPoint = hovered(in: runs)
+        // With no pointer the card shows the current reading, not the open
+        // bucket's average, so the number agrees with the meters above.
+        let displayed = hoveredPoint?.value ?? history.latest?.value
+
         VStack(alignment: .leading, spacing: 2) {
-            HStack {
+            HStack(spacing: 4) {
                 Image(systemName: icon)
                 Text(title).font(Font.system(size: 10, weight: .semibold))
-                Spacer()
-                if let value = displayedValue {
-                    Text(String(format: dynamicScale ? "%.1f" : "%.0f%%", value))
+                Spacer(minLength: 2)
+                if let hoveredPoint, hoveredPoint.fraction < 0.999 {
+                    Text(Self.ago((1 - hoveredPoint.fraction) * range.span))
+                        .font(Typography.caption)
+                        .foregroundColor(.secondary)
+                }
+                if let displayed {
+                    Text(String(format: dynamicScale ? "%.1f" : "%.0f%%", displayed))
                         .font(Typography.readoutSmall)
-                        .opacity(hoveredValue == nil ? 0.65 : 1)
+                        .opacity(hoveredPoint == nil ? 0.65 : 1)
                 }
             }
             .foregroundColor(color)
 
-            graph.frame(height: 40)
+            graph(runs: runs, hoveredPoint: hoveredPoint).frame(height: 40)
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 10)
@@ -227,47 +241,65 @@ struct MiniGraphView: View {
                 )
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
+        .accessibilityLabel("\(title), last \(range.rawValue)")
         .accessibilityValue(String(format: dynamicScale ? "%.1f" : "%.0f percent",
-                                   history.last?.value ?? 0))
+                                   history.latest?.value ?? 0))
+    }
+
+    /// "12m ago" for a hover readout. Seconds only matter in the one-minute view.
+    private static func ago(_ seconds: TimeInterval) -> String {
+        let whole = Int(seconds.rounded())
+        if whole < 60 { return "\(whole)s ago" }
+        return "\(whole / 60)m ago"
     }
 
     /// Drawn straight into a Canvas rather than with SwiftUI Charts. Four of
     /// these refresh every second, and Charts builds a view per data point --
     /// together they cost about a third of a core with the panel open. Canvas
     /// rasterises one layer imperatively for a small fraction of that.
-    private var graph: some View {
+    private func graph(runs: [[HistoryPosition]], hoveredPoint: HistoryPosition?) -> some View {
         GeometryReader { proxy in
             Canvas(opaque: false, rendersAsynchronously: false) { context, size in
-                guard history.count > 1, size.width > 0, size.height > 0 else { return }
+                guard size.width > 0, size.height > 0 else { return }
+                let bound = upperBound(runs)
 
-                let bound = upperBound
-                let stepX = size.width / CGFloat(history.count - 1)
-
-                func position(_ index: Int) -> CGPoint {
-                    let fraction = min(max(history[index].value / bound, 0), 1)
-                    return CGPoint(x: CGFloat(index) * stepX,
-                                   y: size.height - CGFloat(fraction) * size.height)
+                func position(_ point: HistoryPosition) -> CGPoint {
+                    let level = min(max(point.value / bound, 0), 1)
+                    return CGPoint(x: CGFloat(point.fraction) * size.width,
+                                   y: size.height - CGFloat(level) * size.height)
                 }
 
-                var line = Path()
-                line.move(to: position(0))
-                for index in 1..<history.count { line.addLine(to: position(index)) }
-
-                var area = line
-                area.addLine(to: CGPoint(x: size.width, y: size.height))
-                area.addLine(to: CGPoint(x: 0, y: size.height))
-                area.closeSubpath()
-
-                context.fill(area, with: .linearGradient(
+                let gradient = GraphicsContext.Shading.linearGradient(
                     Gradient(colors: [color.opacity(0.3), color.opacity(0)]),
                     startPoint: .zero,
-                    endPoint: CGPoint(x: 0, y: size.height)))
-                context.stroke(line, with: .color(color),
-                               style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+                    endPoint: CGPoint(x: 0, y: size.height))
 
-                if let index = hoveredIndex, history.indices.contains(index) {
-                    let point = position(index)
+                // Each run is drawn on its own so a gap (sleep) stays empty.
+                for run in runs {
+                    guard let first = run.first else { continue }
+                    if run.count == 1 {
+                        let point = position(first)
+                        context.fill(Path(ellipseIn: CGRect(x: point.x - 1.5, y: point.y - 1.5,
+                                                            width: 3, height: 3)),
+                                     with: .color(color))
+                        continue
+                    }
+                    var line = Path()
+                    line.move(to: position(first))
+                    for point in run.dropFirst() { line.addLine(to: position(point)) }
+
+                    var area = line
+                    area.addLine(to: CGPoint(x: position(run[run.count - 1]).x, y: size.height))
+                    area.addLine(to: CGPoint(x: position(first).x, y: size.height))
+                    area.closeSubpath()
+
+                    context.fill(area, with: gradient)
+                    context.stroke(line, with: .color(color),
+                                   style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+                }
+
+                if let hoveredPoint {
+                    let point = position(hoveredPoint)
                     var rule = Path()
                     rule.move(to: CGPoint(x: point.x, y: 0))
                     rule.addLine(to: CGPoint(x: point.x, y: size.height))
@@ -282,11 +314,9 @@ struct MiniGraphView: View {
                 switch phase {
                 case .active(let location):
                     let width = proxy.size.width
-                    guard width > 0, history.count > 1 else { hoveredIndex = nil; return }
-                    let raw = (location.x / width) * CGFloat(history.count - 1)
-                    hoveredIndex = min(max(Int(raw.rounded()), 0), history.count - 1)
+                    hoverFraction = width > 0 ? min(max(Double(location.x / width), 0), 1) : nil
                 case .ended:
-                    hoveredIndex = nil
+                    hoverFraction = nil
                 }
             }
         }
@@ -356,6 +386,8 @@ struct ContentView: View {
     @AppStorage("visiblePanelElements") private var visiblePanelElements = PanelElement.allMask
     @AppStorage("showTopProcesses") private var showTopProcesses = true
     @AppStorage("processSort") private var processSort: ProcessSort = .cpu
+    @AppStorage("processListExpanded") private var processListExpanded = false
+    @AppStorage("historyRange") private var historyRange: HistoryRange = .minute
     @AppStorage("appTheme") private var appTheme: AppTheme = .blue
     @AppStorage("isFloatingWidget") private var isFloatingWidget = false
     @AppStorage("isCompactMode") private var isCompactMode = false
@@ -388,6 +420,7 @@ struct ContentView: View {
     @State private var contentHeight: CGFloat = 0
     @State private var launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
     @State private var launchAtLoginError: String?
+    @State private var processFilter = ""
 
     @ViewBuilder
     private var panelContent: some View {
@@ -849,6 +882,7 @@ struct ContentView: View {
             if PanelElement.allCases.contains(where: { $0.group == .gauges && shows($0) }) { gaugesCard }
             if shows(.memoryDetail) { memoryCard }
             if shows(.cores) { coresCard }
+            if shows(.sensors) { sensorsCard }
             if showTopProcesses { processesCard }
             if shows(.network) || shows(.diskActivity) || shows(.uptime) || (shows(.battery) && monitor.hasBattery) {
                 detailsCard
@@ -947,15 +981,26 @@ struct ContentView: View {
         .card()
     }
 
-    private var rankedProcesses: [ProcessInfoModel] {
-        processSort == .cpu ? monitor.topProcessesByCPU : monitor.topProcessesByMemory
+    // MARK: Processes
+
+    /// Rows shown at once. The panel is a glance, not a process manager, so
+    /// the default stays short; expanding is one click and is remembered.
+    private var processRowLimit: Int { processListExpanded ? 15 : 5 }
+
+    private var rankedProcesses: [ProcessUsage] {
+        var list = processSort == .cpu ? monitor.processesByCPU : monitor.processesByMemory
+        // A process seen only once has no CPU reading yet. Listing it with a
+        // dash would push measured ones off a five-row list.
+        if processSort == .cpu { list.removeAll { $0.cpu == nil } }
+        return ProcessRanking.filter(list, matching: processFilter)
     }
 
     @ViewBuilder
     private var processesCard: some View {
+        let ranked = rankedProcesses
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("TOP PROCESSES").font(Typography.sectionHeader).foregroundColor(.secondary)
+                Text("PROCESSES").font(Typography.sectionHeader).foregroundColor(.secondary)
                 Spacer()
                 // Segmented, because the two orderings are one choice with two
                 // answers and both belong on screen at once.
@@ -970,40 +1015,102 @@ struct ContentView: View {
                 .frame(width: 120)
             }
 
-            if rankedProcesses.isEmpty {
+            // The floating widget is a non-activating panel that never takes
+            // key status, so a text field there could not receive typing.
+            if !isStandalone {
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                    TextField("Filter by name or PID", text: $processFilter)
+                        .textFieldStyle(.plain)
+                        .font(Typography.rowTitle)
+                    if !processFilter.isEmpty {
+                        Button { processFilter = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear filter")
+                    }
+                }
+                .font(Typography.caption)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: Metrics.controlRadius, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                )
+            }
+
+            if monitor.processesByMemory.isEmpty {
                 Text("Sampling...").font(Typography.footnote).foregroundColor(.secondary)
+            } else if ranked.isEmpty {
+                Text(processFilter.isEmpty ? "Measuring CPU..." : "No process matches \u{201C}\(processFilter)\u{201D}.")
+                    .font(Typography.footnote).foregroundColor(.secondary)
             } else {
-                ForEach(rankedProcesses) { process in
+                ForEach(ranked.prefix(processRowLimit)) { process in
                     processRow(process)
                 }
             }
 
-            Button("Open Activity Monitor") {
-                NSWorkspace.shared.open(URL(fileURLWithPath:
-                    "/System/Applications/Utilities/Activity Monitor.app"))
+            if let message = monitor.processActionMessage {
+                HStack(alignment: .top, spacing: 4) {
+                    Text(message)
+                        .font(Typography.caption)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { monitor.clearProcessActionMessage() } label: {
+                        Image(systemName: "xmark").font(Typography.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                    .help("Dismiss")
+                }
+            }
+
+            HStack {
+                if ranked.count > 5 {
+                    Button(processListExpanded ? "Show fewer" : "Show more") {
+                        processListExpanded.toggle()
+                    }
+                }
+                Spacer()
+                Button("Open Activity Monitor") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath:
+                        "/System/Applications/Utilities/Activity Monitor.app"))
+                }
             }
             .font(Typography.caption)
             .buttonStyle(.link)
             .padding(.top, 2)
         }
         .card()
+        // Listing processes forks `ps`; the monitor only does it while a list
+        // is on screen. The measuring probe (`scrolls == false`) is never on
+        // screen and would never report disappearing, so it does not count.
+        .onAppear { if scrolls { monitor.beginObservingProcesses() } }
+        .onDisappear { if scrolls { monitor.endObservingProcesses() } }
     }
 
-    private func processRow(_ process: ProcessInfoModel) -> some View {
-        HStack {
+    private func processRow(_ process: ProcessUsage) -> some View {
+        HStack(spacing: 6) {
             Text(process.name).font(Typography.rowTitle).lineLimit(1).truncationMode(.middle)
-            Spacer()
-            Text(processSort == .cpu
-                 ? String(format: "%.1f%%", process.cpu)
-                 : Self.megabytes(process.memory))
+            Spacer(minLength: 4)
+            // The column not being sorted on, quieter, so both questions — how
+            // busy, how big — are answered without switching.
+            Text(processSort == .cpu ? Self.megabytes(process.memoryMegabytes) : Self.cpuText(process.cpu))
+                .font(Typography.caption)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .frame(width: 50, alignment: .trailing)
+            Text(processSort == .cpu ? Self.cpuText(process.cpu) : Self.megabytes(process.memoryMegabytes))
                 .font(Typography.readout)
-                .foregroundColor(processSort == .cpu && process.cpu > 50 ? .red : .primary)
+                .foregroundColor(processSort == .cpu && (process.cpu ?? 0) > 50 ? .red : .primary)
+                .frame(width: 58, alignment: .trailing)
 
             Button {
                 // A plain click asks the process to quit; only Option-click
                 // forces it, so a mis-click cannot throw away unsaved work.
-                monitor.terminateProcess(pid: process.pid,
-                                         force: NSEvent.modifierFlags.contains(.option))
+                monitor.terminateProcess(process, force: NSEvent.modifierFlags.contains(.option))
             } label: {
                 Image(systemName: "xmark.circle.fill").foregroundColor(.red)
             }
@@ -1011,10 +1118,127 @@ struct ContentView: View {
             .help("Quit \(process.name) (pid \(process.pid)) — hold Option to force quit")
         }
         .hoverHighlight()
+        .contextMenu { processMenu(process) }
+    }
+
+    @ViewBuilder
+    private func processMenu(_ process: ProcessUsage) -> some View {
+        Text("\(process.name) — pid \(process.pid)")
+        Divider()
+        Button("Quit") { monitor.terminateProcess(process) }
+        Button("Force Quit") { monitor.terminateProcess(process, force: true) }
+        Divider()
+        Button("Reveal in Finder") {
+            if let path = process.revealPath {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            }
+        }
+        .disabled(process.revealPath == nil)
+        Button("Copy Name") { Self.copy(process.name) }
+        Button("Copy PID") { Self.copy(String(process.pid)) }
+        if let path = process.path {
+            Button("Copy Path") { Self.copy(path) }
+        }
+    }
+
+    private static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private static func cpuText(_ cpu: Double?) -> String {
+        guard let cpu else { return "\u{2014}" }
+        return String(format: "%.1f%%", cpu)
     }
 
     private static func megabytes(_ value: Double) -> String {
         value >= 1024 ? String(format: "%.1f GB", value / 1024) : String(format: "%.0f MB", value)
+    }
+
+    // MARK: Sensors
+
+    private var sensorsCard: some View {
+        let temps = monitor.temperatures
+        let readings: [(String, Double)] = [("CPU", temps.cpu), ("GPU", temps.gpu),
+                                            ("SSD", temps.ssd), ("Battery", temps.battery)]
+            .compactMap { label, value in value.map { (label, $0) } }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("SENSORS").font(Typography.sectionHeader).foregroundColor(.secondary)
+                Spacer()
+                Text(Self.thermalText(monitor.thermalState))
+                    .font(Font.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(Self.thermalColor(monitor.thermalState))
+                    .help("How hard macOS is working to keep the Mac cool. Above Fair, it slows the processor to shed heat.")
+            }
+
+            if !readings.isEmpty {
+                HStack(spacing: 0) {
+                    ForEach(readings, id: \.0) { label, celsius in
+                        VStack(spacing: 2) {
+                            Text(label).font(Typography.caption).foregroundColor(.secondary)
+                            Text(String(format: "%.0f\u{00B0}", celsius))
+                                .font(Typography.readout)
+                                .foregroundColor(Self.temperatureColor(celsius))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+
+            if !monitor.fanSpeeds.isEmpty {
+                HStack {
+                    Image(systemName: "fanblades.fill").foregroundColor(.secondary)
+                    Text(monitor.fanSpeeds.count == 1 ? "Fan" : "Fans")
+                        .font(Typography.body).foregroundColor(.secondary)
+                    Spacer()
+                    Text(monitor.fanSpeeds.map { String(format: "%.0f", $0) }.joined(separator: " \u{00B7} ") + " rpm")
+                        .font(Typography.readout)
+                }
+                .accessibilityElement(children: .combine)
+            }
+
+            if readings.isEmpty && monitor.fanSpeeds.isEmpty && monitor.hasReadSensors {
+                Text("This Mac does not report temperatures or fan speeds to apps.")
+                    .font(Typography.footnote).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .card()
+        .onAppear { if scrolls { monitor.beginObservingSensors() } }
+        .onDisappear { if scrolls { monitor.endObservingSensors() } }
+    }
+
+    private static func thermalText(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "Nominal"
+        case .fair: return "Fair"
+        case .serious: return "Serious"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
+        }
+    }
+
+    private static func thermalColor(_ state: ProcessInfo.ThermalState) -> Color {
+        switch state {
+        case .nominal: return .green
+        case .fair: return .yellow
+        case .serious: return .orange
+        case .critical: return .red
+        @unknown default: return .secondary
+        }
+    }
+
+    /// Apple Silicon throttles from about 100 °C; 80 is where it is working
+    /// hard enough to be worth noticing.
+    private static func temperatureColor(_ celsius: Double) -> Color {
+        switch celsius {
+        case 95...: return .red
+        case 80..<95: return .yellow
+        default: return .primary
+        }
     }
 
     private var detailsCard: some View {
@@ -1063,11 +1287,29 @@ struct ContentView: View {
     }
 
     private var historyGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
-            if shows(.cpuHistory) { MiniGraphView(title: "CPU", icon: "cpu", color: appTheme.color, history: monitor.cpuHistory) }
-            if shows(.gpuHistory) { MiniGraphView(title: "GPU", icon: "sparkles.tv", color: .mint, history: monitor.gpuHistory) }
-            if shows(.memoryHistory) { MiniGraphView(title: "Memory", icon: "memorychip", color: .purple, history: monitor.memoryHistory) }
-            if shows(.networkHistory) { MiniGraphView(title: "Net KB/s", icon: "network", color: .cyan, history: monitor.networkHistory, dynamicScale: true) }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("HISTORY").font(Typography.sectionHeader).foregroundColor(.secondary)
+                Spacer()
+                Picker("", selection: $historyRange) {
+                    ForEach(HistoryRange.allCases) { range in
+                        Text(range.rawValue).tag(range)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+                .frame(width: 120)
+                .help("How far back the graphs reach")
+            }
+            .padding(.horizontal, 2)
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
+                if shows(.cpuHistory) { MiniGraphView(title: "CPU", icon: "cpu", color: appTheme.color, history: monitor.cpuHistory, range: historyRange) }
+                if shows(.gpuHistory) { MiniGraphView(title: "GPU", icon: "sparkles.tv", color: .mint, history: monitor.gpuHistory, range: historyRange) }
+                if shows(.memoryHistory) { MiniGraphView(title: "Memory", icon: "memorychip", color: .purple, history: monitor.memoryHistory, range: historyRange) }
+                if shows(.networkHistory) { MiniGraphView(title: "Net KB/s", icon: "network", color: .cyan, history: monitor.networkHistory, range: historyRange, dynamicScale: true) }
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import MactivityCore
 
 /// Default values for every `@AppStorage` key in ContentView. Registering them
 /// keeps `UserDefaults.standard.bool(forKey:)` in AppDelegate in agreement with
@@ -18,6 +19,8 @@ enum Defaults {
         "menuBarStyle": MenuBarStyle.both.rawValue,
         "settingsTab": SettingsTab.panel.rawValue,
         "processSort": ProcessSort.cpu.rawValue,
+        "processListExpanded": false,
+        "historyRange": HistoryRange.minute.rawValue,
         "automaticUpdateChecks": true,
         "cleaningDuration": KeyboardLock.defaultDuration,
 
@@ -295,9 +298,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         button.setAccessibilityTitle(accessibilityTitle(for: segments))
     }
 
-    /// The last 30 samples, scaled to 0...1 for the sparkline.
-    private func normalised(_ history: [DataPoint], ceiling: Double?) -> [Double] {
-        let recent = history.suffix(30).map(\.value)
+    /// The last 30 one-second samples, scaled to 0...1 for the sparkline.
+    private func normalised(_ history: MetricHistory, ceiling: Double?) -> [Double] {
+        let recent = history.points(for: .minute).suffix(30).map(\.value)
         guard !recent.isEmpty else { return [] }
         // A percentage is pinned to 0-100 so its shape stays comparable; the
         // network graph has no ceiling and tracks its own peak instead.

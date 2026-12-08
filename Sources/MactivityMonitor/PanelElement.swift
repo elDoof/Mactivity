@@ -5,6 +5,9 @@ enum PanelElement: Int, CaseIterable, Identifiable {
     case hardware, cpu, gpu, memory, disk, memoryDetail, cores
     case network, diskActivity, uptime, battery
     case cpuHistory, gpuHistory, memoryHistory, networkHistory
+    // Appended, never inserted: the raw values are bit positions in a
+    // persisted mask.
+    case sensors
 
     enum Group: String, CaseIterable {
         case gauges = "Usage gauges", details = "Details", history = "History graphs"
@@ -40,15 +43,36 @@ enum PanelElement: Int, CaseIterable, Identifiable {
         case .gpuHistory: return "GPU history"
         case .memoryHistory: return "Memory history"
         case .networkHistory: return "Network history"
+        case .sensors: return "Temperatures and fans"
         }
     }
 
     /// Preserve the sections hidden by the previous Compact Mode, while making
     /// density and section visibility independent from this point onward.
     static func migrateVisibility(in defaults: UserDefaults) {
+        defer { addElementsIntroducedSince(in: defaults) }
         guard defaults.object(forKey: "visiblePanelElements") == nil else { return }
         let oldCompactMask = [hardware, cpu, gpu, memory, disk, cores].reduce(0) { $0 | $1.mask }
         defaults.set(defaults.bool(forKey: "isCompactMode") ? oldCompactMask : allMask,
                      forKey: "visiblePanelElements")
+    }
+
+    /// Elements added in later releases, by the revision that added them. A
+    /// stored mask predates them, so without this an upgrade would leave every
+    /// new section hidden and undiscoverable. Each is switched on once; hiding
+    /// it afterwards sticks.
+    private static let introductions: [(revision: Int, elements: [PanelElement])] = [
+        (1, [.sensors]),
+    ]
+
+    private static func addElementsIntroducedSince(in defaults: UserDefaults) {
+        let key = "panelElementsRevision"
+        let seen = defaults.integer(forKey: key)
+        var mask = defaults.integer(forKey: "visiblePanelElements")
+        for introduction in introductions where introduction.revision > seen {
+            for element in introduction.elements { mask |= element.mask }
+        }
+        defaults.set(mask, forKey: "visiblePanelElements")
+        defaults.set(introductions.map(\.revision).max() ?? 0, forKey: key)
     }
 }

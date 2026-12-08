@@ -18,6 +18,11 @@ jobs:
       - name: Build (release)
         run: swift build -c release
 
+      # Version comparison (the updater's downgrade guard), rate and
+      # per-process CPU maths, history bucketing and sensor decoding.
+      - name: Unit tests
+        run: swift test
+
       # Universal, matching the artifact that is actually released, so an
       # Intel-only break surfaces here rather than at release time.
       - name: Assemble app bundle (universal)

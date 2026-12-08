@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.0
+
+- Process CPU is the load right now. It was `ps`'s `pcpu` column, a decaying
+  average over each process's lifetime: a process that had just started
+  spinning read low, and one that had just stopped read high for a minute.
+  It is now measured from the change in CPU time between samples.
+- Process list: filter by name or PID, show up to fifteen rows, a second
+  column with the other measure, and a right-click menu with Quit, Force Quit,
+  Reveal in Finder, Copy Name, Copy PID and Copy Path.
+- Quitting a process the system will not let you quit says so. The row used
+  to disappear either way, which looked like success.
+- History graphs reach back one minute, ten minutes or an hour, plotted by
+  time, so a sleep shows as a gap rather than being silently squeezed out.
+- Temperatures and fans: CPU, GPU, SSD and battery temperatures, fan speeds
+  and the thermal state, in a new Sensors section. Shown to existing users
+  once on upgrade; hide it in Settings like any other section.
+- Network and disk rates are divided by the time that actually passed. After
+  waking from sleep, everything transferred while asleep used to land in a
+  single "second", producing a spike that also flattened the network graph.
+- `ps` and the sensors are only read while their section is on screen. With
+  the panel closed, Mactivity no longer forks a process every four seconds.
+- Unit tests for the updater's version comparison and the maths behind every
+  reading, run in CI.
+
 ## 1.2.0
 
 - Menu bar readout is drawn rather than typeset: each metric gets its own glyph,

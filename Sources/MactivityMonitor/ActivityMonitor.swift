@@ -4,21 +4,7 @@ import IOKit
 import IOKit.ps
 import SwiftUI
 import Metal
-
-struct DataPoint: Identifiable {
-    let id = UUID()
-    let time: Date
-    let value: Double
-}
-
-struct ProcessInfoModel: Identifiable {
-    let id = UUID()
-    let pid: Int32
-    let name: String
-    let cpu: Double
-    /// Resident size in megabytes.
-    let memory: Double
-}
+import MactivityCore
 
 /// Which column the process list is ranked by. The two orderings answer
 /// different questions — what is burning the battery right now, and what is
@@ -31,8 +17,8 @@ enum ProcessSort: String, CaseIterable, Identifiable {
 }
 
 /// Polls system statistics once per second. All mutation happens on the main
-/// thread: the timer is scheduled on the main run loop and the two background
-/// helpers (`ps` parsing, disk capacity) hop back before publishing.
+/// thread: the timer is scheduled on the main run loop and the background
+/// helpers (`ps` parsing, sensors, disk capacity) hop back before publishing.
 class ActivityMonitor: ObservableObject {
     @Published var macModel: String = ""
     @Published var gpuName: String = ""
@@ -70,21 +56,52 @@ class ActivityMonitor: ObservableObject {
     @Published var batteryHealthPercent: Double = 0
     @Published var batteryCondition: String = ""
 
-    @Published var cpuHistory: [DataPoint] = []
-    @Published var memoryHistory: [DataPoint] = []
-    @Published var gpuHistory: [DataPoint] = []
-    @Published var networkHistory: [DataPoint] = []
+    @Published var cpuHistory = MetricHistory()
+    @Published var memoryHistory = MetricHistory()
+    @Published var gpuHistory = MetricHistory()
+    /// Combined upload and download, in KB/s.
+    @Published var networkHistory = MetricHistory()
 
-    @Published var topProcessesByCPU: [ProcessInfoModel] = []
-    @Published var topProcessesByMemory: [ProcessInfoModel] = []
+    /// Every process, ranked each way. Only sampled while a process list is
+    /// on screen — see `beginObservingProcesses`.
+    @Published var processesByCPU: [ProcessUsage] = []
+    @Published var processesByMemory: [ProcessUsage] = []
+    /// Why the last Quit or Force Quit did not happen, shown under the list.
+    @Published var processActionMessage: String?
+
+    @Published var temperatures = TemperatureSummary()
+    @Published var fanSpeeds: [Double] = []
+    /// False until the first sensor read finishes, so the card can tell
+    /// "not read yet" apart from "this Mac reports nothing".
+    @Published var hasReadSensors = false
+    /// The public, coarse thermal signal. Available on every Mac, so the
+    /// sensors card always has something true to say even where the
+    /// undocumented sensor interfaces return nothing.
+    @Published var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
 
     @Published var coreUsages: [Double] = []
     @Published var memoryPressure: String = "Normal"
     @Published var memoryPressureColor: Color = .green
 
-    private let maxHistoryItems = 60
-
     private var timer: Timer?
+    /// Times the interval behind the disk and network rates. Five seconds is
+    /// generous for a one-second timer; anything longer was a sleep or a stall.
+    private var rateClock = SampleClock(maximumGap: 5)
+
+    /// `ps` runs off the main thread, one at a time. The tracker is only ever
+    /// touched on this queue.
+    private let processQueue = DispatchQueue(label: "Mactivity.processes", qos: .utility)
+    private var processTracker = ProcessCPUTracker()
+    private var processSampleInFlight = false
+    private var processObservers = 0
+    private var nextProcessTick = 0
+
+    private let sensorQueue = DispatchQueue(label: "Mactivity.sensors", qos: .utility)
+    /// Created on first use, on `sensorQueue`: opening the SMC and enumerating
+    /// the HID sensors is wasted work for someone who never shows the card.
+    private var sensorReader: SensorReader?
+    private var sensorObservers = 0
+    private var sensorSampleInFlight = false
     private var previousCpuInfo: host_cpu_load_info?
 
     private var previousCoreInfos: processor_info_array_t?
@@ -103,7 +120,6 @@ class ActivityMonitor: ObservableObject {
 
     private var previousDiskRead: UInt64 = 0
     private var previousDiskWrite: UInt64 = 0
-    private var firstDiskCheck = true
 
     private var gpuEntries: [io_registry_entry_t] = []
     private var diskEntries: [io_registry_entry_t] = []
@@ -181,6 +197,9 @@ class ActivityMonitor: ObservableObject {
     private func updateStats() {
         let now = Date()
         tickCount += 1
+        // One interval for every rate this tick, so disk and network agree on
+        // how long "per second" was.
+        let elapsed = rateClock.lap(at: SampleClock.now())
 
         cpuUsage = getCPUUsage()
         updateCoreUsages()
@@ -188,15 +207,21 @@ class ActivityMonitor: ObservableObject {
         updateMemoryUsage()
 
         gpuUsage = getGPUUsage()
-        updateNetworkUsage(now: now)
-        updateDiskIO()
+        updateNetworkUsage(now: now, elapsed: elapsed)
+        updateDiskIO(elapsed: elapsed)
 
         // Throttle heavy/slow-changing operations
-        if tickCount % 4 == 0 {
-            updateTopProcesses()
+        if processObservers > 0, tickCount >= nextProcessTick {
+            sampleProcesses()
+            nextProcessTick = tickCount + 4
+        }
+        if sensorObservers > 0, tickCount % 3 == 0 {
+            sampleSensors()
         }
         if tickCount % 5 == 0 {
             updateMemoryPressure()
+            let state = ProcessInfo.processInfo.thermalState
+            if state != thermalState { thermalState = state }
         }
         if tickCount % 10 == 1 {
             getDiskUsage()
@@ -204,30 +229,71 @@ class ActivityMonitor: ObservableObject {
             updateBatteryUsage()
         }
 
-        // Add to history every second for smooth graphs
-        append(DataPoint(time: now, value: cpuUsage), to: &cpuHistory)
-        append(DataPoint(time: now, value: memoryUsage), to: &memoryHistory)
-        append(DataPoint(time: now, value: gpuUsage), to: &gpuHistory)
+        cpuHistory.append(cpuUsage, at: now)
+        memoryHistory.append(memoryUsage, at: now)
+        gpuHistory.append(gpuUsage, at: now)
     }
 
-    private func append(_ point: DataPoint, to history: inout [DataPoint]) {
-        history.append(point)
-        if history.count > maxHistoryItems {
-            history.removeFirst(history.count - maxHistoryItems)
-        }
+    // MARK: - On-demand sampling
+
+    /// A process list has come on screen. Listing every process forks `ps`,
+    /// which is the most expensive thing the monitor does; with nobody looking
+    /// at the result there is no reason to pay for it every four seconds.
+    ///
+    /// The first sample is taken immediately, so the memory ranking appears at
+    /// once, and the second two seconds later rather than four, because CPU
+    /// load needs two samples to exist at all.
+    func beginObservingProcesses() {
+        processObservers += 1
+        guard processObservers == 1 else { return }
+        sampleProcesses()
+        nextProcessTick = tickCount + 2
     }
+
+    func endObservingProcesses() {
+        processObservers = max(processObservers - 1, 0)
+    }
+
+    /// The sensors card has come on screen. Same reasoning as processes.
+    func beginObservingSensors() {
+        sensorObservers += 1
+        if sensorObservers == 1 { sampleSensors() }
+    }
+
+    func endObservingSensors() {
+        sensorObservers = max(sensorObservers - 1, 0)
+    }
+
+    // MARK: - Process actions
 
     /// Asks a process to exit. The default SIGTERM lets it shut down cleanly;
     /// `force` sends SIGKILL, which cannot be caught and discards any unsaved
     /// work. Direct syscall — no need to spawn /bin/kill.
-    func terminateProcess(pid: Int32, force: Bool = false) {
-        guard pid > 0 else { return }
-        kill(pid, force ? SIGKILL : SIGTERM)
-        topProcessesByCPU.removeAll { $0.pid == pid }
-        topProcessesByMemory.removeAll { $0.pid == pid }
+    ///
+    /// The row is only removed once the signal was actually delivered. Before,
+    /// it vanished either way, so quitting a system process looked like it had
+    /// worked when the kernel had refused.
+    func terminateProcess(_ process: ProcessUsage, force: Bool = false) {
+        guard process.pid > 0 else { return }
+        let result = kill(process.pid, force ? SIGKILL : SIGTERM)
+        let error = errno
+        if result == 0 || error == ESRCH {
+            // ESRCH: it had already exited, which is the outcome asked for.
+            processesByCPU.removeAll { $0.pid == process.pid }
+            processesByMemory.removeAll { $0.pid == process.pid }
+            processActionMessage = nil
+        } else if error == EPERM {
+            processActionMessage = "\(process.name) belongs to the system or another user, so only an administrator can quit it."
+        } else {
+            processActionMessage = "Could not quit \(process.name): \(String(cString: strerror(error)))."
+        }
     }
 
-    private func updateDiskIO() {
+    func clearProcessActionMessage() {
+        processActionMessage = nil
+    }
+
+    private func updateDiskIO(elapsed: TimeInterval?) {
         var readBytes: UInt64 = 0
         var writeBytes: UInt64 = 0
 
@@ -247,18 +313,17 @@ class ActivityMonitor: ObservableObject {
             previousDiskWrite = writeBytes
         }
 
-        if firstDiskCheck {
-            firstDiskCheck = false
-            return
-        }
+        // No interval on the first poll, or after a sleep: this sample only
+        // sets the baseline, and the previous reading stays up for a second.
+        guard let elapsed else { return }
 
         // A volume disappearing between polls can make the running total drop;
-        // an unsigned subtraction there would trap, so clamp instead.
-        let readDiff = readBytes >= previousDiskRead ? readBytes - previousDiskRead : 0
-        let writeDiff = writeBytes >= previousDiskWrite ? writeBytes - previousDiskWrite : 0
+        // that reads as idle rather than trapping on unsigned subtraction.
+        let readDiff = Rate.monotonicDelta(from: previousDiskRead, to: readBytes)
+        let writeDiff = Rate.monotonicDelta(from: previousDiskWrite, to: writeBytes)
 
-        diskReadRate = Self.rateString(readDiff)
-        diskWriteRate = Self.rateString(writeDiff)
+        diskReadRate = Self.rateString(Rate.perSecond(readDiff, over: elapsed))
+        diskWriteRate = Self.rateString(Rate.perSecond(writeDiff, over: elapsed))
     }
 
     /// One formatter, reused: building a ByteCountFormatter is not free and
@@ -429,55 +494,77 @@ class ActivityMonitor: ObservableObject {
         }
     }
 
-    /// Ranks processes by CPU and by resident memory from a single sample.
+    /// Lists every process with its current CPU load and resident memory.
     ///
     /// This still shells out to `ps`. libproc would avoid the fork, but
     /// `proc_pidinfo(PROC_PIDTASKINFO)` is refused for processes the user does
     /// not own — on a normal account that hides WindowServer, kernel_task and
     /// every daemon, which is most of what someone opens a monitor to find.
-    /// The subprocess runs every fourth tick on a background queue; the fork
-    /// is cheaper than the blind spot.
-    private func updateTopProcesses() {
-        DispatchQueue.global(qos: .background).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/bin/ps")
-            task.arguments = ["-eo", "pid,pcpu,rss,comm"]
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = FileHandle.nullDevice
+    /// `ps` gets their CPU time through sysctl, which is not restricted.
+    ///
+    /// CPU load comes from the change in cumulative CPU time between samples
+    /// (see `ProcessCPUTracker`), not from `ps`'s own `pcpu` column, which is
+    /// a lifetime average and lags reality by a minute.
+    private func sampleProcesses() {
+        // A sample still running means ps is slow (a loaded machine); queuing
+        // another behind it would only pile up forks.
+        guard !processSampleInFlight else { return }
+        processSampleInFlight = true
 
-            do {
-                try task.run()
-                // Drain before waiting: a full pipe buffer would otherwise
-                // deadlock `ps` against `waitUntilExit()`.
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
+        processQueue.async { [weak self] in
+            guard let self else { return }
+            let records = Self.runPS()
+            let usages = records.map { self.processTracker.update(with: $0, at: SampleClock.now()) }
+            let byCPU = usages.map(ProcessRanking.byCPU)
+            let byMemory = usages.map(ProcessRanking.byMemory)
 
-                guard let output = String(data: data, encoding: .utf8) else { return }
-                var all = [ProcessInfoModel]()
-                for line in output.split(separator: "\n").dropFirst() {
-                    let trimmed = line.trimmingCharacters(in: .whitespaces)
-                    let parts = trimmed.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-                    guard parts.count == 4,
-                          let pid = Int32(parts[0]),
-                          let cpu = Double(parts[1]),
-                          let residentKB = Double(parts[2]) else { continue }
+            DispatchQueue.main.async {
+                self.processSampleInFlight = false
+                // A failed run keeps the previous list rather than blanking it.
+                guard let byCPU, let byMemory else { return }
+                self.processesByCPU = byCPU
+                self.processesByMemory = byMemory
+            }
+        }
+    }
 
-                    var name = String(parts[3]).trimmingCharacters(in: .whitespaces)
-                    if let lastSlash = name.lastIndex(of: "/") {
-                        name = String(name[name.index(after: lastSlash)...])
-                    }
-                    all.append(ProcessInfoModel(pid: pid, name: name, cpu: cpu,
-                                                memory: residentKB / 1024))
-                }
+    private static func runPS() -> [ProcessRecord]? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ProcessListParser.psArguments
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+        } catch {
+            return nil
+        }
+        // Drain before waiting: a full pipe buffer would otherwise deadlock
+        // `ps` against `waitUntilExit()`.
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0, let output = String(data: data, encoding: .utf8) else { return nil }
+        let records = ProcessListParser.parse(output)
+        return records.isEmpty ? nil : records
+    }
 
-                let byCPU = Array(all.sorted { $0.cpu > $1.cpu }.prefix(5))
-                let byMemory = Array(all.sorted { $0.memory > $1.memory }.prefix(5))
-                DispatchQueue.main.async {
-                    self.topProcessesByCPU = byCPU
-                    self.topProcessesByMemory = byMemory
-                }
-            } catch { }
+    /// Reads temperatures and fans off the main thread. The first read opens
+    /// the SMC and enumerates the HID sensors, which is why the reader is
+    /// created here lazily rather than at launch.
+    private func sampleSensors() {
+        guard !sensorSampleInFlight else { return }
+        sensorSampleInFlight = true
+        sensorQueue.async { [weak self] in
+            guard let self else { return }
+            if self.sensorReader == nil { self.sensorReader = SensorReader() }
+            let reading = self.sensorReader?.read() ?? SensorReader.Reading()
+            DispatchQueue.main.async {
+                self.sensorSampleInFlight = false
+                if !self.hasReadSensors { self.hasReadSensors = true }
+                if reading.temperatures != self.temperatures { self.temperatures = reading.temperatures }
+                if reading.fanSpeeds != self.fanSpeeds { self.fanSpeeds = reading.fanSpeeds }
+            }
         }
     }
 
@@ -620,7 +707,7 @@ class ActivityMonitor: ObservableObject {
         return min(maxUsage, 100.0)
     }
 
-    private func updateNetworkUsage(now: Date) {
+    private func updateNetworkUsage(now: Date, elapsed: TimeInterval?) {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0 else { return }
 
@@ -662,23 +749,33 @@ class ActivityMonitor: ObservableObject {
         localIP = foundIP ?? "Offline"
 
         // Only interfaces present in both samples contribute a delta. Kernel
-        // counters are 32-bit and wrap, so &- stays correct across a wrap.
-        var sentDiff: UInt32 = 0
-        var receivedDiff: UInt32 = 0
+        // counters are 32-bit and wrap; the delta is taken at that width so it
+        // stays correct across a wrap, then summed at 64 bits so several busy
+        // interfaces cannot overflow the total.
+        var sentDiff: UInt64 = 0
+        var receivedDiff: UInt64 = 0
         for (name, bytes) in currentSent {
-            if let previous = previousInterfaceSent[name] { sentDiff &+= bytes &- previous }
+            if let previous = previousInterfaceSent[name] { sentDiff += Rate.delta(from: previous, to: bytes) }
         }
         for (name, bytes) in currentReceived {
-            if let previous = previousInterfaceReceived[name] { receivedDiff &+= bytes &- previous }
+            if let previous = previousInterfaceReceived[name] { receivedDiff += Rate.delta(from: previous, to: bytes) }
         }
 
         previousInterfaceSent = currentSent
         previousInterfaceReceived = currentReceived
 
-        networkUploadRate = Self.rateString(sentDiff)
-        networkDownloadRate = Self.rateString(receivedDiff)
+        // First poll, or the first after a sleep: the counters moved by
+        // however much happened while nobody was measuring. That is a baseline,
+        // not a reading, and graphing it would flatten the rest of the history
+        // under one enormous spike.
+        guard let elapsed else { return }
 
-        let totalKbps = (Double(sentDiff) + Double(receivedDiff)) / 1024.0
-        append(DataPoint(time: now, value: totalKbps), to: &networkHistory)
+        let sentPerSecond = Rate.perSecond(sentDiff, over: elapsed)
+        let receivedPerSecond = Rate.perSecond(receivedDiff, over: elapsed)
+        networkUploadRate = Self.rateString(sentPerSecond)
+        networkDownloadRate = Self.rateString(receivedPerSecond)
+
+        let totalKBps = (Double(sentPerSecond) + Double(receivedPerSecond)) / 1024.0
+        networkHistory.append(totalKBps, at: now)
     }
 }

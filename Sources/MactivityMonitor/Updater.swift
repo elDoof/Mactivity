@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Security
+import MactivityCore
 
 /// Checks GitHub Releases for a newer build and replaces the running app with
 /// it.
@@ -338,30 +339,5 @@ private struct Release: Decodable {
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
         case assets
-    }
-}
-
-/// Dotted numeric version, tolerant of the leading "v" that release tags carry.
-struct Version: Comparable, CustomStringConvertible {
-    private let parts: [Int]
-
-    init?(_ string: String) {
-        let trimmed = string.hasPrefix("v") ? String(string.dropFirst()) : string
-        let fields = trimmed.split(separator: ".").map { field -> Int? in
-            Int(field.prefix { $0.isNumber })
-        }
-        guard !fields.isEmpty, !fields.contains(where: { $0 == nil }) else { return nil }
-        parts = fields.compactMap { $0 }
-    }
-
-    var description: String { parts.map(String.init).joined(separator: ".") }
-
-    static func < (lhs: Version, rhs: Version) -> Bool {
-        for index in 0..<max(lhs.parts.count, rhs.parts.count) {
-            let left = index < lhs.parts.count ? lhs.parts[index] : 0
-            let right = index < rhs.parts.count ? rhs.parts[index] : 0
-            if left != right { return left < right }
-        }
-        return false
     }
 }
